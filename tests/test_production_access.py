@@ -9,6 +9,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from config import settings as settings_module
+from src.data import access_loader
 from src.models.data_cleaner import clean_m1
 from src.models.material_normalizer import canonical_material, load_canonical_map, load_status_canonicals
 
@@ -26,6 +27,63 @@ class AccessTypesTests(unittest.TestCase):
         self.assertEqual(len(result), 2)
         self.assertEqual(result["report_datetime"].tolist(),
                          [pd.Timestamp("2026-06-23 00:04:43"), pd.Timestamp("2026-06-23 08:15:00")])
+
+
+class Access32BridgeTests(unittest.TestCase):
+    """Puente para Office/Access de 32 bits (PowerShell de SysWOW64)."""
+
+    def _settings(self):
+        settings_module.get_settings.cache_clear()
+        with mock.patch.dict(os.environ, {"ACCESS_DB_PATH": r"C:\datos\base.accdb"}, clear=True):
+            try:
+                return settings_module.get_settings()
+            finally:
+                settings_module.get_settings.cache_clear()
+
+    def _fake_run(self, csv_text, cols_text, returncode=0, stderr=b""):
+        def run(args, env, **kwargs):
+            out = Path(env["SIKA_ACCESS_OUT"])
+            if returncode == 0:
+                out.write_text(csv_text, encoding="utf-8")
+                Path(f"{out}.cols").write_text(cols_text, encoding="utf-8")
+            return mock.Mock(returncode=returncode, stderr=stderr, stdout=b"")
+        return run
+
+    def test_auto_uses_bridge_without_64bit_driver(self):
+        fake_pyodbc = mock.Mock(drivers=mock.Mock(return_value=["SQL Server"]))
+        with mock.patch.object(access_loader, "pyodbc", fake_pyodbc), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(access_loader._use_powershell_bridge())
+        fake_pyodbc.drivers.return_value = ["Microsoft Access Driver (*.mdb, *.accdb)"]
+        with mock.patch.object(access_loader, "pyodbc", fake_pyodbc), mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(access_loader._use_powershell_bridge())
+
+    def test_bridge_keeps_types_and_rows(self):
+        csv_text = (
+            "ReportDate,ReportTime,Recipe1Name,NumberBatchDone1,OperatorName,Peso\n"
+            "2026-06-23 00:00:00,1899-12-30 00:04:43,\"CERAM, 130\",1,007,12.5\n"
+            "2026-06-23 00:00:00,1899-12-30 08:15:00,NA,2,,\n"
+        )
+        cols_text = "ReportDate\tdate\nReportTime\tdate\nRecipe1Name\ttext\nNumberBatchDone1\tother\nOperatorName\ttext\nPeso\tother\n"
+        loader = access_loader.AccessTableLoader(self._settings())
+        with mock.patch.dict(os.environ, {"ACCESS_BRIDGE": "powershell32"}), \
+                mock.patch.object(access_loader, "_powershell32", return_value=Path("powershell.exe")), \
+                mock.patch.object(access_loader.subprocess, "run", side_effect=self._fake_run(csv_text, cols_text)):
+            raw = loader.load_table("table_report_m1")
+        self.assertEqual(raw["Recipe1Name"].tolist(), ["CERAM, 130", "NA"])
+        self.assertEqual(raw["OperatorName"].iloc[0], "007")
+        self.assertAlmostEqual(raw["Peso"].iloc[0], 12.5)
+        result = clean_m1(raw)
+        self.assertEqual(result["report_datetime"].tolist(),
+                         [pd.Timestamp("2026-06-23 00:04:43"), pd.Timestamp("2026-06-23 08:15:00")])
+
+    def test_bridge_error_is_reported(self):
+        loader = access_loader.AccessTableLoader(self._settings())
+        with mock.patch.dict(os.environ, {"ACCESS_BRIDGE": "powershell32", "ACCESS_RETRIES": "0"}), \
+                mock.patch.object(access_loader, "_powershell32", return_value=Path("powershell.exe")), \
+                mock.patch.object(access_loader.subprocess, "run",
+                                  side_effect=self._fake_run("", "", returncode=1, stderr=b"Tabla inexistente")):
+            with self.assertRaisesRegex(RuntimeError, "Tabla inexistente"):
+                loader.load_table("table_date")
 
 
 class SettingsTests(unittest.TestCase):

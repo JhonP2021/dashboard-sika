@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -14,6 +14,7 @@ from src.components.layout import CARD_CSS, card
 from src.components.sidebar import render_sidebar
 from src.data.access_loader import AccessTableLoader
 from src.data.csv_loader import CSVTableLoader
+from src.data.dataset_store import DatasetStore
 from src.models.data_merger import (
     apply_dashboard_filters, material_long, operator_long, prepare_dashboard_data,
     status_canonicals,
@@ -24,13 +25,28 @@ st.set_page_config(page_title="Control de Pesajes · Sika", layout="wide")
 st.markdown(CARD_CSS, unsafe_allow_html=True)
 
 
-# max_entries=1: sólo se conserva la versión vigente. Cada entrada lleva el
-# histórico completo y sin tope se acumulaban copias hasta que vencía el TTL.
-@st.cache_data(ttl=3 * 60 * 60, max_entries=1, show_spinner="Actualizando datos de producción...")
-def load_dashboard_data(mode: str, source_fingerprint: tuple):
+CACHE_HOURS = 3
+# Minutos antes de que venzan las 3 h en que se empieza a recargar en segundo
+# plano, para que nadie espere la lectura de Access al abrir el dashboard.
+PREFETCH_MINUTES = env_number("DASHBOARD_PREFETCH_MINUTES", 5.0)
+
+
+def _load_dashboard_data(mode: str):
     settings = get_settings()
     loader = CSVTableLoader(settings) if mode == "DEV" else AccessTableLoader(settings)
-    return prepare_dashboard_data(loader.load_all()), datetime.now().astimezone()
+    return prepare_dashboard_data(loader.load_all())
+
+
+# Un único almacén para todas las sesiones (cache_resource no copia el valor):
+# guarda la versión vigente y la renueva en segundo plano. Ver dataset_store.
+@st.cache_resource
+def _dataset_store(mode: str) -> DatasetStore:
+    return DatasetStore(
+        load=lambda: _load_dashboard_data(mode),
+        ttl=timedelta(hours=CACHE_HOURS),
+        lead=timedelta(minutes=max(0.0, PREFETCH_MINUTES)),
+        retry=timedelta(minutes=max(1.0, env_number("DASHBOARD_RETRY_MINUTES", 10.0))),
+    )
 
 
 def _source_fingerprint(settings) -> tuple:
@@ -96,27 +112,29 @@ def main() -> None:
                  "Revisa la ruta en Iniciar_Dashboard.bat.")
         return
 
-    try:
-        dataset, loaded_at = load_dashboard_data(settings.mode, _source_fingerprint(settings))
-        st.session_state["last_dashboard_dataset"] = dataset
-        st.session_state["last_dashboard_loaded_at"] = loaded_at
-        using_fallback = False
-    except Exception:
-        dataset = st.session_state.get("last_dashboard_dataset")
-        loaded_at = st.session_state.get("last_dashboard_loaded_at")
-        if dataset is None or loaded_at is None:
-            raise
-        using_fallback = True
+    store = _dataset_store(settings.mode)
+    if store.snapshot().dataset is None:
+        with st.spinner("Cargando datos de producción desde Access... la primera carga puede tardar unos minutos."):
+            snapshot = store.get(_source_fingerprint(settings))
+    else:
+        snapshot = store.get(_source_fingerprint(settings))
+    dataset, loaded_at = snapshot.dataset, snapshot.loaded_at
 
-    age_hours = (datetime.now().astimezone() - loaded_at).total_seconds() / 3600
-    if using_fallback:
+    if st.session_state.pop("dashboard_refresh_failed", False):
         st.warning(
             "No fue posible actualizar la base de Access. "
             "Se muestran los últimos datos cargados correctamente."
         )
+    elif snapshot.last_error is not None:
+        st.warning(
+            "La última actualización automática desde Access falló; se reintentará sola. "
+            "Se muestran los últimos datos cargados correctamente."
+        )
+    age_hours = (datetime.now().astimezone() - loaded_at).total_seconds() / 3600
+    next_refresh = f" · próxima actualización: {snapshot.next_refresh_at:%H:%M}" if snapshot.next_refresh_at else ""
     st.caption(
         f"Última carga: {loaded_at:%d/%m/%Y %H:%M:%S} · "
-        f"caché de 3 horas · antigüedad: {age_hours:.1f} h"
+        f"antigüedad: {age_hours:.1f} h{next_refresh}"
     )
     data = dataset.m1
     if data.empty:
@@ -142,7 +160,11 @@ def main() -> None:
         available_materials=available_materials,
     )
     if filters.refresh_requested:
-        load_dashboard_data.clear()
+        with st.spinner("Actualizando datos desde Access... esto puede tardar un momento."):
+            try:
+                store.refresh()
+            except Exception:
+                st.session_state["dashboard_refresh_failed"] = True
         st.rerun()
     filtered = apply_dashboard_filters(
         dataset, date_range=filters.date_range, formula_keys=filters.formula_keys,
