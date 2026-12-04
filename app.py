@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -15,11 +16,15 @@ from src.components.sidebar import render_sidebar
 from src.data.access_loader import AccessTableLoader
 from src.data.csv_loader import CSVTableLoader
 from src.data.dataset_store import DatasetStore
+from src.logging_setup import setup_logging
 from src.models.data_merger import (
     apply_dashboard_filters, material_long, operator_long, prepare_dashboard_data,
     status_canonicals,
 )
 
+
+setup_logging()
+log = logging.getLogger("dashboard")
 
 st.set_page_config(page_title="Control de Pesajes · Sika", layout="wide")
 st.markdown(CARD_CSS, unsafe_allow_html=True)
@@ -164,6 +169,7 @@ def main() -> None:
             try:
                 store.refresh()
             except Exception:
+                log.exception("Falló la actualización manual desde Access (botón Actualizar datos)")
                 st.session_state["dashboard_refresh_failed"] = True
         st.rerun()
     filtered = apply_dashboard_filters(
@@ -212,5 +218,7 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
+        log.exception("No fue posible cargar el dashboard")
         st.error("No fue posible cargar el dashboard.")
+        st.code(f"{type(error).__name__}: {error}")
         st.info("Revisa la ruta de Access, que la base no esté bloqueada y que el controlador ODBC esté instalado.")

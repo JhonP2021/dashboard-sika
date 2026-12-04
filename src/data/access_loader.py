@@ -48,7 +48,7 @@ def _with_retries(action):
             if attempt >= retries:
                 break
             delay = 2 ** attempt
-            log.warning("Access query failed (attempt %s/%s); retrying in %ss", attempt + 1, retries + 1, delay)
+            log.warning("Falló la lectura de Access (intento %s/%s), reintento en %ss: %s", attempt + 1, retries + 1, delay, error)
             time.sleep(delay)
     raise RuntimeError(f"No fue posible leer la base de Access después de {retries + 1} intentos: {last_error}") from last_error
 
@@ -101,23 +101,28 @@ public static class SikaAccessExport {
     }
 
     static OleDbConnection Open(string db) {
-        string error = "";
-        foreach (string provider in new string[] { "Microsoft.ACE.OLEDB.16.0", "Microsoft.ACE.OLEDB.12.0" }) {
-            try {
-                OleDbConnectionStringBuilder builder = new OleDbConnectionStringBuilder();
-                builder.Provider = provider;
-                builder.DataSource = db;
-                // Sólo lectura y sin bloquear a nadie: la línea sigue
-                // escribiendo en la base mientras se lee.
-                builder["Mode"] = "Read|Share Deny None";
-                OleDbConnection connection = new OleDbConnection(builder.ConnectionString);
-                connection.Open();
-                return connection;
-            } catch (Exception e) {
-                error = e.Message;
+        // Cadena armada a mano (sin OleDbConnectionStringBuilder) y con varias
+        // variantes: algunos equipos rechazan "Mode" con el error "Format of the
+        // initialization string does not conform to the OLE DB specification".
+        string[] providers = new string[] { "Microsoft.ACE.OLEDB.16.0", "Microsoft.ACE.OLEDB.12.0", "Microsoft.Jet.OLEDB.4.0" };
+        // 17 = Read (1) + Share Deny None (16) en número: es la combinación que
+        // se quiere (sólo lectura sin bloquear a la línea) y evita el texto
+        // "Read|Share Deny None", que es el que daba el error de formato.
+        string[] modes = new string[] { "Mode=17;", "Mode=Share Deny None;", "Mode=Read;", "" };
+        StringBuilder errors = new StringBuilder();
+        foreach (string provider in providers) {
+            foreach (string mode in modes) {
+                string cs = "Provider=" + provider + ";Data Source=" + db + ";" + mode + "Persist Security Info=False;";
+                try {
+                    OleDbConnection connection = new OleDbConnection(cs);
+                    connection.Open();
+                    return connection;
+                } catch (Exception e) {
+                    errors.AppendLine("[" + provider + " " + (mode == "" ? "sin Mode" : mode) + "] " + e.Message);
+                }
             }
         }
-        throw new Exception("No se pudo abrir Access con el proveedor ACE OLEDB de 32 bits: " + error);
+        throw new Exception("No se pudo abrir Access (ruta: " + db + "). Intentos:\n" + errors.ToString());
     }
 
     public static void Run(string db, string table, string outPath) {
@@ -159,6 +164,7 @@ public static class SikaAccessExport {
 
 _EXPORT_SCRIPT = (
     "$ErrorActionPreference = 'Stop'\n"
+    "$ProgressPreference = 'SilentlyContinue'\n"
     "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
     "try {\n"
     "Add-Type -ReferencedAssemblies System.Data -TypeDefinition @'\n"
